@@ -419,6 +419,9 @@ class AdaptiveMM(SimAgent):
             pending_sell_qty=pending_sell,
             mid_price_ticks=fs.mid_price_ticks,
             drawdown_ticks=drawdown,
+            toxicity_score=float(getattr(tox, "toxicity_score", 0.0)),
+            adverse_markout=float(getattr(tox, "adverse_markout", 0.0)),
+            markout_ewma_ticks=float(getattr(tox, "markout_ewma_ticks", 0.0)),
         )
         allowed = {a.side: a for a in risk.actions}
         if Side.BUY in allowed:
@@ -795,6 +798,8 @@ class MarketSimulator:
                     "total_volume": int(s["total_volume"]),
                     "adverse_fills_count": int(s["adverse_fills_count"]),
                     "avg_realized_spread_ticks": float(s["avg_realized_spread_ticks"]) if s.get("avg_realized_spread_ticks") is not None else 0.0,
+                    "avg_quoted_spread_ticks": float(s["avg_quoted_spread_ticks"]) if s.get("avg_quoted_spread_ticks") is not None else 0.0,
+                    "avg_post_fill_adverse_markout_ticks": float(s["avg_post_fill_adverse_markout_ticks"]) if s.get("avg_post_fill_adverse_markout_ticks") is not None else 0.0,
                     "latency_p50_us": float(summary["latency_us"]["p50"]),
                     "latency_p95_us": float(summary["latency_us"]["p95"]),
                     "latency_p99_us": float(summary["latency_us"]["p99"]),

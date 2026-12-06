@@ -60,6 +60,9 @@ class ToxicitySnapshot:
     recommended_half_spread_widen_ticks: float
     return_shock_z: float
     realized_spread_ewma_ticks: float = 0.0
+    fill_realized_spread_ewma_ticks: float = 0.0
+    markout_ewma_ticks: float = 0.0
+    depth_depletion: float = 0.0
 
 
 @dataclass(slots=True)
@@ -96,6 +99,9 @@ class ToxicityEstimator:
         self._last_mid: float = 0.0
         self._pending: Deque[_PendingMarkout] = deque()
         self._realized_spread_ewma: float = 0.0
+        self._fill_realized_spread_ewma: float = 0.0
+        self._markout_ewma_ticks: float = 0.0
+        self._depth_depletion_ewma: float = 0.0
         self._last: Optional[ToxicitySnapshot] = None
 
     @property
@@ -114,6 +120,9 @@ class ToxicityEstimator:
         self._last_mid = 0.0
         self._pending.clear()
         self._realized_spread_ewma = 0.0
+        self._fill_realized_spread_ewma = 0.0
+        self._markout_ewma_ticks = 0.0
+        self._depth_depletion_ewma = 0.0
         self._last = None
 
     def note_own_fill(self, *, timestamp: int, side: str, fill_price_ticks: int, qty: int, mid_price_ticks: float) -> None:
@@ -124,6 +133,15 @@ class ToxicityEstimator:
         mid = _safe(mid_price_ticks, default=float(fill_price_ticks))
         if mid <= 0:
             mid = float(fill_price_ticks)
+        # Immediate realized spread from MM perspective (ticks): positive means captured edge at fill.
+        if side == Side.BUY:
+            immediate = float(mid - float(fill_price_ticks))
+        else:
+            immediate = float(float(fill_price_ticks) - mid)
+        immediate = _clip(immediate, -20.0, 20.0)
+        a = self.config.markout_alpha
+        alpha_fill = a if immediate < self._fill_realized_spread_ewma else (a * 0.35)
+        self._fill_realized_spread_ewma = (1.0 - alpha_fill) * self._fill_realized_spread_ewma + alpha_fill * immediate
         self._pending.append(
             _PendingMarkout(
                 ts=int(timestamp),
@@ -142,6 +160,8 @@ class ToxicityEstimator:
             a = self.config.markout_alpha
             self._adverse_markout_ewma = (1.0 - a) * self._adverse_markout_ewma
             self._realized_spread_ewma = (1.0 - a * 0.25) * self._realized_spread_ewma
+            self._markout_ewma_ticks = (1.0 - a * 0.25) * self._markout_ewma_ticks
+            self._fill_realized_spread_ewma = (1.0 - a * 0.25) * self._fill_realized_spread_ewma
             return self._adverse_markout_ewma
         mid = _safe(mid_price_ticks, self._last_mid)
         if mid <= 0:
@@ -153,6 +173,8 @@ class ToxicityEstimator:
         weight_sum = 0.0
         realized_w = 0.0
         realized_sum = 0.0
+        markout_sum = 0.0
+        markout_w = 0.0
         for item in self._pending:
             age = int(timestamp) - item.ts
             max_h = max(item.horizons) if item.horizons else 1
@@ -176,6 +198,8 @@ class ToxicityEstimator:
             else:
                 captured = float(item.fill_price - item.fill_mid)
                 adverse_ticks = float(mid - item.fill_mid)
+            markout_sum += adverse_ticks * qty_w
+            markout_w += qty_w
             realized_net = (2.0 * captured) - adverse_ticks
             realized_sum += realized_net * qty_w
             realized_w += qty_w
@@ -192,6 +216,12 @@ class ToxicityEstimator:
             self._adverse_markout_ewma = (1.0 - alpha) * self._adverse_markout_ewma + alpha * target
         else:
             self._adverse_markout_ewma = (1.0 - a * 0.35) * self._adverse_markout_ewma
+        if markout_w > 0:
+            obs_markout = _clip(markout_sum / markout_w, -20.0, 20.0)
+            alpha_m = a if obs_markout > self._markout_ewma_ticks else (a * 0.35)
+            self._markout_ewma_ticks = (1.0 - alpha_m) * self._markout_ewma_ticks + alpha_m * obs_markout
+        else:
+            self._markout_ewma_ticks = (1.0 - a * 0.25) * self._markout_ewma_ticks
         if realized_w > 0:
             obs_spread = _clip(realized_sum / realized_w, -20.0, 20.0)
             alpha_rs = a if obs_spread < self._realized_spread_ewma else (a * 0.35)
@@ -265,6 +295,9 @@ class ToxicityEstimator:
         a_sweep = self.config.sweep_alpha
         self._sweep_ewma = (1.0 - a_sweep) * self._sweep_ewma + a_sweep * sweep_signal
         sweep_intensity = _clip(max(self._sweep_ewma, sweep_signal * 0.9), 0.0, 1.0)
+        depth_depletion = _clip(max(0.0, 1.0 - (depth / max(depth_base, 1.0))), 0.0, 1.0)
+        self._depth_depletion_ewma = (1.0 - a_sweep) * self._depth_depletion_ewma + a_sweep * depth_depletion
+        depth_depletion = _clip(max(self._depth_depletion_ewma, depth_depletion), 0.0, 1.0)
 
         # (c) Cancellation-to-trade ratio spike.
         ct_ratio = float(cancellations) / float(max(1, trade_count))
@@ -293,7 +326,7 @@ class ToxicityEstimator:
         )
         # Nonlinear boost when multiple independent toxicity channels agree.
         confluence = flow_toxicity * (0.5 * adverse_component + 0.35 * sweep_intensity + 0.15 * cancel_trade_ratio_spike)
-        toxicity = _clip(toxicity + 0.30 * confluence, 0.0, 1.0)
+        toxicity = _clip(toxicity + 0.30 * confluence + 0.10 * depth_depletion * flow_toxicity, 0.0, 1.0)
         # Fast path: strong one-sided sweep is treated as toxic immediately.
         if sweep_intensity > 0.55 and flow_toxicity > 0.65:
             toxicity = max(toxicity, _clip(0.65 + 0.35 * sweep_intensity * flow_toxicity, 0.0, 1.0))
@@ -307,7 +340,7 @@ class ToxicityEstimator:
             regime = "CALM"
 
         # Dynamic adverse-selection premium in ticks (used by quoter/risk layer).
-        premium = max(0.0, toxicity * 4.0 + adverse_component * 3.0 + sweep_intensity * 2.0)
+        premium = max(0.0, toxicity * 4.0 + adverse_component * 3.0 + sweep_intensity * 2.0 + depth_depletion * 1.5)
         widen = max(0.0, premium)
 
         snap = ToxicitySnapshot(
@@ -322,6 +355,9 @@ class ToxicityEstimator:
             recommended_half_spread_widen_ticks=_safe(widen, 0.0),
             return_shock_z=_safe(_clip(_safe(return_shock_z, 0.0), -20.0, 20.0), 0.0),
             realized_spread_ewma_ticks=_safe(self._realized_spread_ewma, 0.0),
+            fill_realized_spread_ewma_ticks=_safe(self._fill_realized_spread_ewma, 0.0),
+            markout_ewma_ticks=_safe(self._markout_ewma_ticks, 0.0),
+            depth_depletion=_safe(depth_depletion, 0.0),
         )
         self._last = snap
         return snap

@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from src.engine.simulator import MarketSimulator, ScenarioConfig, scenario_config
+from src.main import _format_benchmark_table, run_ablation_benchmark, run_tournament
 from tests.invariant_utils import check_result_report_invariants
 
 
@@ -97,6 +98,39 @@ def test_adversarial_mm_controls_adverse_selection_in_spoof_and_sweep() -> None:
     # Survival: bounded drawdown and no catastrophic loss relative to naive.
     assert float(np.max(adap_dd)) < float(np.max(naive_dd))
     assert float(np.min(adap_pnls)) > float(np.min(naive_pnls))
+
+
+def test_benchmark_and_tournament_reports_required_metrics() -> None:
+    for runner in (run_ablation_benchmark, run_tournament):
+        payload = runner(seed=42, seeds=2, steps=80)
+        assert payload["seeds"] == [42, 43]
+        assert payload["scenarios"] == ["calm", "high_vol", "toxic_informed", "spoof_and_sweep", "flash_crash", "tournament_mixed"]
+        assert payload["runs_per_agent"] == 12
+        assert len(payload["summary"]) == 3
+        required = {
+            "net_pnl_mean",
+            "net_pnl_median",
+            "realized_spread_mean",
+            "quoted_spread_mean",
+            "adverse_markout_loss_mean",
+            "sharpe_mean",
+            "max_drawdown_mean",
+            "inventory_std_mean",
+            "fill_ratio_mean",
+            "latency_p50_us_mean",
+            "latency_p95_us_mean",
+            "latency_p99_us_mean",
+            "throughput_ticks_per_sec",
+            "decision_throughput_per_sec",
+        }
+        for row in payload["summary"]:
+            assert required.issubset(row.keys())
+            assert math.isfinite(float(row["net_pnl_mean"]))
+            assert float(row["latency_p99_us_mean"]) < 2000.0
+        table = _format_benchmark_table(payload)
+        assert "net_pnl_mean" in table
+        assert "adv_mkout" in table
+        assert "Per-scenario net PnL mean" in table
 
 
 def test_adversarial_mm_survives_unseen_seeds_and_scales() -> None:

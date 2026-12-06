@@ -41,6 +41,8 @@ class AgentState:
     maker_volume: int = 0
     taker_volume: int = 0
     adverse_fills_count: int = 0
+    adverse_markout_loss_ticks_sum: float = 0.0
+    adverse_markout_loss_samples: int = 0
     quoted_spread_ticks_sum: int = 0
     quoted_spread_samples: int = 0
     realized_spread_ticks_sum: int = 0
@@ -323,6 +325,14 @@ class Ledger:
                     st.adverse_fills_count += 1
                 elif side == Side.SELL and price_ticks < float(reference_mid_ticks):
                     st.adverse_fills_count += 1
+                # Post-fill adverse markout loss (ticks, MM perspective; positive = adverse).
+                if side == Side.BUY:
+                    markout_loss = float(price_ticks) - float(reference_mid_ticks)
+                else:
+                    markout_loss = float(reference_mid_ticks) - float(price_ticks)
+                if markout_loss > 0:
+                    st.adverse_markout_loss_ticks_sum += markout_loss
+                st.adverse_markout_loss_samples += 1
         else:
             st.taker_fills += 1
             st.taker_volume += qty
@@ -533,6 +543,12 @@ class Ledger:
             return None
         return st.realized_spread_ticks_sum / st.realized_spread_samples
 
+    def avg_post_fill_adverse_markout_ticks(self, agent_id: str) -> Optional[float]:
+        st = self.ensure_agent(agent_id)
+        if st.adverse_markout_loss_samples == 0:
+            return None
+        return st.adverse_markout_loss_ticks_sum / st.adverse_markout_loss_samples
+
     def snapshot(self, agent_id: str, mark_price_ticks: Optional[int] = None) -> Dict[str, object]:
         st = self.ensure_agent(agent_id)
         mark = self._marks.get(agent_id) if mark_price_ticks is None else mark_price_ticks
@@ -561,6 +577,7 @@ class Ledger:
             "maker_volume": st.maker_volume,
             "taker_volume": st.taker_volume,
             "adverse_fills_count": st.adverse_fills_count,
+            "avg_post_fill_adverse_markout_ticks": self.avg_post_fill_adverse_markout_ticks(agent_id),
             "avg_quoted_spread_ticks": self.avg_quoted_spread_ticks(agent_id),
             "avg_realized_spread_ticks": self.avg_realized_spread_ticks(agent_id),
             "latency_ns": self.latency_percentiles_ns(agent_id),
@@ -625,6 +642,9 @@ class Ledger:
             "maker_volume": st.maker_volume,
             "taker_volume": st.taker_volume,
             "adverse_fills_count": st.adverse_fills_count,
+            "avg_post_fill_adverse_markout_ticks": self.avg_post_fill_adverse_markout_ticks(agent_id),
+            "avg_quoted_spread_ticks": self.avg_quoted_spread_ticks(agent_id),
+            "avg_realized_spread_ticks": self.avg_realized_spread_ticks(agent_id),
             "pending_open_orders": self.pending_open_order_count(agent_id),
             "open_bid_qty": st.open_bid_qty,
             "open_ask_qty": st.open_ask_qty,

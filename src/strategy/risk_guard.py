@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Optional
+import math
 
 from src.engine.order_book import Side
 
@@ -88,6 +89,25 @@ class RiskGuard:
         projected = inventory - (pending_sell_qty + qty)
         return abs(projected) <= self.limits.max_inventory and (pending_sell_qty + qty) <= self.limits.max_open_exposure
 
+    def _risk_tolerance_scale(
+        self,
+        *,
+        inventory: int,
+        toxicity_score: float = 0.0,
+        adverse_markout: float = 0.0,
+        markout_ewma_ticks: float = 0.0,
+    ) -> float:
+        # Tighten exposure/size when recent markouts are adverse; relax slightly only when benign.
+        tox = max(0.0, min(1.0, float(toxicity_score)))
+        adv = max(0.0, min(1.0, float(adverse_markout)))
+        markout = float(markout_ewma_ticks)
+        adverse_pressure = max(0.0, min(1.0, 0.55 * tox + 0.35 * adv + 0.20 * max(0.0, markout)))
+        inv_pressure = min(1.0, abs(int(inventory)) / max(1, int(self.limits.max_inventory)))
+        tighten = min(0.75, 0.45 * adverse_pressure + 0.25 * tox * inv_pressure + 0.15 * max(0.0, markout) / 2.0)
+        benign = max(0.0, 1.0 - 1.5 * tox - 1.5 * adv - max(0.0, markout))
+        loosen = min(0.10, 0.10 * benign * (1.0 - 0.5 * inv_pressure))
+        return max(0.25, min(1.10, 1.0 - tighten + loosen))
+
     def clamp_quote(
         self,
         action: QuoteAction,
@@ -96,6 +116,9 @@ class RiskGuard:
         pending_buy_qty: int = 0,
         pending_sell_qty: int = 0,
         mid_price_ticks: Optional[float] = None,
+        toxicity_score: float = 0.0,
+        adverse_markout: float = 0.0,
+        markout_ewma_ticks: float = 0.0,
     ) -> Optional[QuoteAction]:
         side = Side.validate(action.side)
         if not isinstance(action.price_ticks, int) or not isinstance(action.qty, int):
@@ -103,7 +126,15 @@ class RiskGuard:
         if action.qty <= 0 or action.price_ticks <= 0:
             return None
 
-        qty = min(int(action.qty), int(self.limits.max_order_qty))
+        tol = self._risk_tolerance_scale(
+            inventory=inventory,
+            toxicity_score=toxicity_score,
+            adverse_markout=adverse_markout,
+            markout_ewma_ticks=markout_ewma_ticks,
+        )
+        max_qty = max(1, int(math.ceil(self.limits.max_order_qty * tol)))
+        max_exposure = max(1, int(math.ceil(self.limits.max_open_exposure * min(1.0, 0.85 + 0.15 * tol))))
+        qty = min(int(action.qty), max_qty)
         lo, hi = self._collar(mid_price_ticks)
         price = min(max(int(action.price_ticks), lo), hi)
 
@@ -118,10 +149,10 @@ class RiskGuard:
         # Enforce inventory/open exposure caps by shrinking qty.
         if side == Side.BUY:
             max_by_inv = self.limits.max_inventory - (inventory + pending_buy_qty)
-            max_by_exp = self.limits.max_open_exposure - pending_buy_qty
+            max_by_exp = max_exposure - pending_buy_qty
         else:
             max_by_inv = self.limits.max_inventory - (pending_sell_qty - inventory)
-            max_by_exp = self.limits.max_open_exposure - pending_sell_qty
+            max_by_exp = max_exposure - pending_sell_qty
         qty = min(qty, max_by_inv, max_by_exp)
         if qty <= 0:
             return None
@@ -143,9 +174,20 @@ class RiskGuard:
         pending_sell_qty: int = 0,
         mid_price_ticks: Optional[float] = None,
         drawdown_ticks: float = 0.0,
+        toxicity_score: float = 0.0,
+        adverse_markout: float = 0.0,
+        markout_ewma_ticks: float = 0.0,
     ) -> RiskDecision:
         if self.drawdown_breached(drawdown_ticks):
             return RiskDecision(allowed=False, actions=[], reason="drawdown_circuit_breaker", circuit_breaker=True)
+
+        tol = self._risk_tolerance_scale(
+            inventory=inventory,
+            toxicity_score=toxicity_score,
+            adverse_markout=adverse_markout,
+            markout_ewma_ticks=markout_ewma_ticks,
+        )
+        max_exposure = max(1, int(math.ceil(self.limits.max_open_exposure * min(1.0, 0.85 + 0.15 * tol))))
 
         # Clamp individually first.
         clamped: list[QuoteAction] = []
@@ -156,6 +198,9 @@ class RiskGuard:
                 pending_buy_qty=pending_buy_qty,
                 pending_sell_qty=pending_sell_qty,
                 mid_price_ticks=mid_price_ticks,
+                toxicity_score=toxicity_score,
+                adverse_markout=adverse_markout,
+                markout_ewma_ticks=markout_ewma_ticks,
             )
             if c is not None:
                 clamped.append(c)
@@ -194,19 +239,19 @@ class RiskGuard:
             if action.qty <= 0 or action.price_ticks < self.limits.min_price_ticks:
                 continue
             if side == Side.BUY:
-                if not self.can_quote_side(side, inventory=inventory, pending_buy_qty=pending_buy, pending_sell_qty=pending_sell, qty=action.qty):
-                    # Try to shrink to fit.
+                # Recompute projected with dynamic exposure cap.
+                if not self.can_quote_side(side, inventory=inventory, pending_buy_qty=pending_buy, pending_sell_qty=pending_sell, qty=action.qty) or (pending_buy + action.qty) > max_exposure:
                     max_by_inv = self.limits.max_inventory - (inventory + pending_buy)
-                    max_by_exp = self.limits.max_open_exposure - pending_buy
+                    max_by_exp = max_exposure - pending_buy
                     action.qty = min(action.qty, max_by_inv, max_by_exp)
                     if action.qty <= 0:
                         continue
                 pending_buy += action.qty
                 out.append(action)
             else:
-                if not self.can_quote_side(side, inventory=inventory, pending_buy_qty=pending_buy, pending_sell_qty=pending_sell, qty=action.qty):
+                if not self.can_quote_side(side, inventory=inventory, pending_buy_qty=pending_buy, pending_sell_qty=pending_sell, qty=action.qty) or (pending_sell + action.qty) > max_exposure:
                     max_by_inv = self.limits.max_inventory - (pending_sell - inventory)
-                    max_by_exp = self.limits.max_open_exposure - pending_sell
+                    max_by_exp = max_exposure - pending_sell
                     action.qty = min(action.qty, max_by_inv, max_by_exp)
                     if action.qty <= 0:
                         continue
