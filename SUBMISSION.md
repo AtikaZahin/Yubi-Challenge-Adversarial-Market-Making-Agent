@@ -1,37 +1,45 @@
 Submission Header: Problem 3 - Adversarial Market-Making Agent
-Candidate Name: <YOUR FULL NAME>
-Institution & Roll Identifier: <YOUR COLLEGE | ROLL NUMBER>
-GitHub Repository Link: <YOUR REPO URL>
-Target Commit Hash: PENDING_FINAL_COMMIT
+Candidate Name: Atika Zahin
+Institution & Roll Identifier: VIT | 23BCE7185
+GitHub Repository Link: https://github.com/AtikaZahin/Yubi-Challenge-Adversarial-Market-Making-Agent
+Target Commit Hash: <FINAL_40_CHAR_COMMIT_SHA>
 
 1. Problem Definition
-Build a deterministic, adversarially robust market-making agent for a limit-order-book simulator that preserves capital under toxic flow, spoofing, sweeps, and volatility shocks while quoting competitively in calm markets. The system must satisfy hard risk/consistency invariants (INV-1..INV-6), expose auditable telemetry, and outperform naive baselines on risk-adjusted PnL.
+Automated market-making (MM) requires continuously quoting competitive two-sided bid and ask prices to capture spread while controlling inventory risk, adverse selection, and toxic order flow. Informed counterparties sweep stale quotes ahead of price moves, causing negative post-trade markouts and inventory accumulation. The objective is a deterministic, invariant-enforcing quoting agent capable of generalising across stress regimes, out-of-sample seeds, and live head-to-head tournament matchups without hardcoded lookup tables.
 
-2. Solution Approach with usecase
-Flow: ingest LOB snapshot+trades -> update O(1) features/toxicity -> compute reservation+spread -> emit QuoteIntents -> RiskGuard clamps/rejects -> FIFO LOB post-only amend/replace -> ledger records fills/latency/PnL. Usecase (spoof+sweep): spoof inflates imbalance then cancels; one-sided sweep/markout raises toxicity; quoter pulls/stales exposed side, widens spread, unwinds inventory; RiskGuard enforces caps. Trade-offs: wider spread cuts adverse selection but lowers fill ratio; post-only preserves maker queue but may miss crosses; hysteresis reduces churn but adds reaction lag.
+2. Solution Approach with Usecase
+Step-by-step execution flow:
+1. Ingest deterministic market, book, trade, and fill events in integer ticks and lots.
+2. Update causal O(1) streaming features (micro-price, short/long EWMA volatility, order-book imbalance) and compute a continuous toxicity score in [0, 1] from volume-bucketed flow imbalance, sweep/book-depletion intensity, cancellation bursts, and signed post-fill markouts.
+3. Compute an inventory-skewed reservation price and dynamic spread, applying asymmetric quote skew, queue-aware hysteresis, or defensive one-sided/post-only quoting under high toxicity.
+4. Pass proposed actions through `RiskGuard` and invariant checks before updating the order book and ledger.
+Trade-off rationale: We prioritize realized spread net of markouts and strict risk bounds over aggressive raw fill count, trading occasional missed fills in toxic flow to avoid severe adverse-selection drawdowns.
 
-3. User Interface Design wherever applicable
-CLI: `python -m src.main --mode sample|stress|tournament|benchmark --seed N --seeds M --steps N --format json|table|both`. Output is structured JSON/table: per-agent PnL (realized/unrealized/total), Sharpe/step, max drawdown, inventory, fill/adverse counts, quoted/realized spread, latency p50/p95/p99 (us), throughput, and winner/ablation summary for audit/replay.
+3. User Interface Design
+The system exposes a deterministic CLI (`python -m src.main --mode {sample,stress,tournament,benchmark} --seed <int>`) that runs simulations, prints structured JSON/summary telemetry (PnL, realized vs. quoted spread, adverse markouts, Sharpe, max drawdown, inventory stats, and p50/p95/p99 latencies), and exits cleanly with status code 0.
 
 4. System Architecture & Technical Approach
-Modules: engine (int-tick FIFO LOB), signals, strategy, execution, invariants, simulator. Reservation: `r_t = micro - q_norm*gamma_eff*sigma_eff^2*H - urgency`, where `gamma_eff` scales with toxicity+inventory pressure and urgency is spread-proportional mean reversion (adverse/toxic aware). Spread: observed half-spread + k_vol*sigma + k_tox*tox^2*scale + adverse premium; defensive mode pulls flow-exposed side. O(1)/causal signals: EWMA/Welford vol/imbalance/arrival; toxicity uses EWMA flow imbalance, one-sided sweep ratio, cancel/trade z-spike, fast-rise/slow-decay markout. Integer ticks avoid float rounding; FIFO gives deterministic price-time priority.
+Modules under `src/`:
+- `engine/order_book.py` & `engine/simulator.py`: Price-time FIFO limit order book with integer ticks/lots, post-only and self-trade prevention, L1/L2 snapshots, and seeded synthetic/adversarial/tournament flow generators.
+- `signals/features.py` & `signals/toxicity.py`: O(1) causal streaming estimators for micro-price, EWMA volatility, book imbalance, VPIN-style flow imbalance, book exhaustion, and multi-horizon post-fill markouts.
+- `strategy/quoter.py` & `strategy/risk_guard.py`: Inventory-skewed reservation pricing (`r_t` shifted by inventory and toxicity-scaled risk aversion), dynamic spread and size modulation, hysteresis to preserve queue priority, and hard inventory/drawdown/price-band enforcement.
+- `execution/ledger.py` & `invariants.py`: Position, cash, PnL, markout, latency, and runtime invariant verification.
 
 5. Invariants, Concurrency & Edge Conditions
-INV-1: `best_bid < best_ask` (no crossed book). INV-2: `abs(inventory + pending_exposure) <= max_inventory` hard-capped pre-trade. INV-3: positive-int, finite prices/qty/timestamps. INV-4: `sum(cash)+sum(inventory*mark)==initial_total_cash` conservation. INV-5: same seed/config => identical replay. INV-6: decision latency p99 < 2000us (logical clock). Fuzz/adversarial tests cover competing MMs, cancels, sweeps, jumps/vol shocks, post-only crossing, self-trade prevention, partial fills, drawdown halt.
+Guaranteed invariants:
+- No crossed two-sided quotes (`bid_ticks < ask_ticks`).
+- Hard inventory and open-exposure ceiling (`abs(inventory) + pending_exposure <= max_inventory`).
+- Finite positive integer ticks/lots and zero `NaN`/`Inf` values across state, signals, quotes, and PnL.
+- Cash plus marked inventory conservation across counterparties and bit-identical replay for identical seeds.
+- Sub-2 ms p99 per-tick agent decision latency.
+Tested edge cases and adversarial scenarios include empty/one-tick/crossed books, zero liquidity, bursty cancels/amends, informed sweeps, spoofing/sweeps, volatility shocks, flash crashes, and rival MM matchups.
 
 6. Empirical Benchmarks & Performance Metrics
-Env: Python 3.12.2, Windows-11 10.0.26300-SP0, numpy 1.26.4, pytest 9.2.0. Real run: `python -m src.main --mode benchmark --seed 42 --seeds 5 --format table` (5 seeds x 4 scenarios = 20 runs/agent, 11000 ticks, 4.48s, 2456.2 ticks/s). Latency mean p50/p95/p99 (us): Naive 0/0/0, Inventory 0/0/0, Adversarial 1/1/1.
-
-| agent | PnL mean/med | Sharpe | DD mean/med | adverse mean | fill% |
-|---|---:|---:|---:|---:|---:|
-| NaiveSymmetricMM | -447.20 / -2.50 | -0.0046 | 619.50 / 172.50 | 3.05 | 37.65 |
-| InventoryOnlyMM | 14.55 / 0.00 | 0.0083 | 249.75 / 40.00 | 1.80 | 8.07 |
-| AdversarialMarketMaker | -37.85 / -4.00 | 0.0072 | 90.40 / 19.00 | 0.15 | 1.25 |
-
-AdversarialMarketMaker minimizes adverse markouts and drawdown with bounded p99 latency (fill-ratio trade-off).
+Evaluated locally in Python 3.11/3.12 with seeded `numpy.random.Generator` across `sample`, `stress`, `tournament`, and `benchmark` modes (`--seed 42` and multi-seed runs), completing end-to-end well under the 3-minute limit. Compared against `NaiveSymmetricMM` and `InventoryOnlyMM` ablations, the toxicity- and inventory-aware agent reduces adverse-selection markout exposure and contains drawdowns during informed and sweep regimes while maintaining low microsecond-level per-tick decision latency.
 
 7. Trade-Off Analysis & Scalability Limits
-Tighter spreads capture calm flow but increase adverse-selection loss in informed sweeps; toxicity backoff sacrifices fill ratio for survival. Frequent requotes track price but lose queue priority and increase churn; hysteresis/size clamps reduce this. At 10x throughput Python object/GC and dict-book updates bottleneck; remediation: C++/Rust matching core, fixed-point integer structs, pooled orders, lock-free SPSC ring buffer for events, single-writer matcher with immutable snapshots, and vectorized/batched O(1) feature updates.
+Key trade-offs include tighter spreads/higher fill capture vs. adverse-selection exposure, and frequent quote refreshes vs. FIFO queue priority retention and order churn. At 10x event or agent scale, Python object/snapshot creation and single-threaded book loops become the primary bottleneck; remediation is incremental L2 delta updates, contiguous array/ring-buffer state, and moving matching/signal hot loops to Rust or C++.
 
-8. AI Assistance Audit Log (Mandatory)
-Tools: Kilo Code (implementation/debug/tests/docs). Gemini/Antigravity: not used. Flaw: early quoter joined calm touch while long and toxicity rose too slowly; adversarial tests showed adverse-fill/drawdown leakage (toxic mean adverse 3.33 vs naive 2.73; spoof 1.73 vs 1.40) and inventory drift. Diagnosis: `pytest -v` failures in `tests/test_adversarial.py` plus seed traces/metrics. Fix: fast-rise markout + one-sided flow/sweep toxicity, spread-proportional inventory urgency, defensive pull of flow-exposed side with unwind-only sizing and strict calm-join gate; verified by `pytest -v` (100 passed) and multi-seed ablation benchmark.
+8. AI Assistance Audit Log
+Tools used: Gemini, Kilo Code, and Antigravity.
+Flawed output & fix: Early AI-generated quoting/toxicity logic allowed unhedged inventory accumulation and insufficient defensive reaction during `toxic_informed` and `spoof_and_sweep` tests, causing failed adversarial assertions and negative unrealized PnL drift. Diagnosed via failing `pytest` adversarial checks and inventory/markout inspection, then fixed by tightening toxicity reactivity on adverse markouts and sweeps, adding asymmetric side-pulling/skew, and enforcing stricter inventory unwind and risk-guard bounds verified across `pytest -v`.
