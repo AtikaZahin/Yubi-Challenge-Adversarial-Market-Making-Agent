@@ -43,9 +43,9 @@ def _median(values: List[float]) -> float:
     return float(statistics.median(values)) if values else 0.0
 
 
-def run_ablation_benchmark(*, seed: int = 42, seeds: int = 5, steps: int | None = None) -> Dict[str, Any]:
+def run_ablation_benchmark(*, seed: int = 42, seeds: int = 20, steps: int | None = None) -> Dict[str, Any]:
     """Multi-seed ablation benchmark across deterministic adversarial scenarios."""
-    scenario_names = ["calm", "high_vol", "toxic_informed", "spoof_and_sweep"]
+    scenario_names = ["calm", "high_vol", "toxic_informed", "spoof_and_sweep", "flash_crash", "tournament_mixed"]
     seed_list = [int(seed) + i for i in range(max(1, int(seeds)))]
     agents = ["mm_naive", "mm_inventory", "mm_adaptive"]
     labels = {
@@ -60,6 +60,7 @@ def run_ablation_benchmark(*, seed: int = 42, seeds: int = 5, steps: int | None 
             "sharpe": [],
             "max_drawdown": [],
             "adverse_markouts": [],
+            "realized_spread": [],
             "fill_ratio": [],
             "latency_p50_us": [],
             "latency_p95_us": [],
@@ -89,6 +90,7 @@ def run_ablation_benchmark(*, seed: int = 42, seeds: int = 5, steps: int | None 
                 m["sharpe"].append(float(a["sharpe_per_step"]))
                 m["max_drawdown"].append(float(a["max_drawdown_ticks"]))
                 m["adverse_markouts"].append(float(a["adverse_fills_count"]))
+                m["realized_spread"].append(float(a.get("avg_realized_spread_ticks", 0.0) or 0.0))
                 m["fill_ratio"].append(float(a["fill_ratio"]))
                 m["latency_p50_us"].append(float(a["latency_p50_us"]))
                 m["latency_p95_us"].append(float(a["latency_p95_us"]))
@@ -119,12 +121,16 @@ def run_ablation_benchmark(*, seed: int = 42, seeds: int = 5, steps: int | None 
             "runs": len(m["pnl"]),
             "pnl_mean": _mean(m["pnl"]),
             "pnl_median": _median(m["pnl"]),
+            "net_pnl_mean": _mean(m["pnl"]),
+            "net_pnl_median": _median(m["pnl"]),
             "sharpe_mean": _mean(m["sharpe"]),
             "sharpe_median": _median(m["sharpe"]),
             "max_drawdown_mean": _mean(m["max_drawdown"]),
             "max_drawdown_median": _median(m["max_drawdown"]),
             "adverse_markouts_mean": _mean(m["adverse_markouts"]),
             "adverse_markouts_median": _median(m["adverse_markouts"]),
+            "realized_spread_mean": _mean(m["realized_spread"]),
+            "realized_spread_median": _median(m["realized_spread"]),
             "fill_ratio_mean": _mean(m["fill_ratio"]),
             "fill_ratio_median": _median(m["fill_ratio"]),
             "latency_p50_us_mean": _mean(m["latency_p50_us"]),
@@ -158,17 +164,17 @@ def _format_benchmark_table(payload: Dict[str, Any]) -> str:
     )
     lines.append("")
     header = (
-        f"{'agent':<24} {'pnl_mean':>10} {'pnl_med':>10} {'sharpe':>8} {'dd_mean':>9} {'dd_med':>9} "
-        f"{'adv_mean':>8} {'fill%':>7} {'p50us':>7} {'p95us':>7} {'p99us':>7}"
+        f"{'agent':<24} {'net_pnl_mean':>12} {'net_pnl_med':>11} {'sharpe':>8} {'dd_mean':>9} {'dd_med':>8} "
+        f"{'realized_spread':>15} {'adv_mkout':>10} {'fill%':>7} {'p50us':>7} {'p95us':>7} {'p99us':>7}"
     )
     lines.append(header)
     lines.append("-" * len(header))
     for row in payload.get("summary", []):
         lines.append(
             f"{str(row.get('label','')):<24} "
-            f"{_fmt(row.get('pnl_mean')):>10} {_fmt(row.get('pnl_median')):>10} {_fmt(row.get('sharpe_mean'),4):>8} "
-            f"{_fmt(row.get('max_drawdown_mean')):>9} {_fmt(row.get('max_drawdown_median')):>9} "
-            f"{_fmt(row.get('adverse_markouts_mean')):>8} {_fmt(100*float(row.get('fill_ratio_mean',0.0))):>7} "
+            f"{_fmt(row.get('net_pnl_mean')):>12} {_fmt(row.get('net_pnl_median')):>11} {_fmt(row.get('sharpe_mean'),4):>8} "
+            f"{_fmt(row.get('max_drawdown_mean')):>9} {_fmt(row.get('max_drawdown_median')):>8} "
+            f"{_fmt(row.get('realized_spread_mean')):>15} {_fmt(row.get('adverse_markouts_mean')):>10} {_fmt(100*float(row.get('fill_ratio_mean',0.0))):>7} "
             f"{_fmt(row.get('latency_p50_us_mean')):>7} {_fmt(row.get('latency_p95_us_mean')):>7} {_fmt(row.get('latency_p99_us_mean')):>7}"
         )
     return "\n".join(lines)
@@ -219,7 +225,7 @@ def main() -> None:
     parser.add_argument("--scenario", default=None, help="Scenario preset (default depends on mode)")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--steps", type=int, default=None)
-    parser.add_argument("--seeds", type=int, default=5, help="Number of deterministic seeds for multi-seed benchmark (benchmark mode)")
+    parser.add_argument("--seeds", type=int, default=20, help="Number of deterministic seeds for multi-seed benchmark (benchmark mode)")
     parser.add_argument("--format", choices=["json", "table", "both"], default="json")
     args = parser.parse_args()
 

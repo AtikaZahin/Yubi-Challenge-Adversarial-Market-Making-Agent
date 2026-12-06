@@ -1,0 +1,8 @@
+Metadata-Version: 2.1
+Name: yubi-challenge
+Version: 0.1.0
+Summary: Deterministic adaptive market-making agent
+Requires-Python: <3.12,>=3.11
+Requires-Dist: numpy==1.26.4
+Provides-Extra: dev
+Requires-Dist: pytest==8.2.2; extra == "dev"

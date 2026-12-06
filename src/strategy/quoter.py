@@ -160,12 +160,15 @@ class AdversarialMarketMaker:
         spread = max(float(getattr(features, "spread_ticks", 0.0)), float(self.config.tick_size))
         tox_score, adverse_markout, regime, _, _, _ = self._toxicity_value(toxicity)
         # Scale-free risk aversion: rises with toxicity and with inventory pressure.
-        inv_pressure = 1.0 + 2.0 * abs(q_norm) + (q_norm * q_norm)  # 1..4, stronger mean reversion
+        # Super-linear near max inventory to force unwind when exposure is extreme.
+        abs_q = abs(q_norm)
+        inv_nl = abs_q + (abs_q ** 3) + max(0.0, (abs_q - 0.7) / 0.3) ** 2
+        inv_pressure = 1.0 + 1.5 * inv_nl
         tox_pressure = 1.0 + float(self.config.gamma_toxicity_scale) * (tox_score * tox_score)
         gamma_eff = float(self.config.gamma) * tox_pressure * inv_pressure
         # Volatility term + spread-based urgency floor so inventory unwinds even in calm/low-vol.
         vol_term = gamma_eff * (sigma_eff * sigma_eff) * float(self.config.horizon)
-        urgency_term = (0.20 + 0.45 * tox_score + 0.35 * adverse_markout) * spread * abs(q_norm)
+        urgency_term = (0.20 + 0.45 * tox_score + 0.35 * adverse_markout + 0.50 * (abs_q ** 2)) * spread * abs_q
         if regime == "TOXIC_FLOW":
             urgency_term *= 1.15
         skew = math.copysign(vol_term + urgency_term, q_norm) if q_norm != 0 else 0.0
@@ -227,34 +230,34 @@ class AdversarialMarketMaker:
             flow_dir = -1
         if extreme or defensive or flow_dir != 0 or regime == "TOXIC_FLOW" or adverse_markout >= 0.20:
             if flow_dir > 0:
-                # Buy-sweep: dangerous to leave stale ASK; adding long bid also risky.
+                # Buy-sweep: ASK is vulnerable (can be lifted into toxic upside).
+                # BID is non-vulnerable; keep it passive/active but not risk-increasing.
                 if q > 0:
                     bid_qty = 0  # don't add to long
                     ask_qty = min(max_q_def, max(min_q, ask_qty))  # keep unwind ask
                     reason = "defensive_unwind_ask"
                 elif q < 0:
-                    # short: bid would unwind (good) but buy-sweep means bid is safe? actually buying into upsweep can be ok for cover.
-                    bid_qty = min(bid_qty, max(min_q, 1))
+                    bid_qty = min(max_q_def, max(min_q, bid_qty))  # cover short is safe in buy pressure
                     ask_qty = 0  # don't add short into buy pressure
-                    reason = "defensive_pull_ask"
+                    reason = "defensive_pull_ask_keep_bid"
                 else:
-                    bid_qty = min(bid_qty, min_q)  # keep tiny passive bid (priced back)
+                    bid_qty = min(bid_qty, min_q)  # keep non-vulnerable side active but small
                     ask_qty = 0
-                    reason = "defensive_pull_ask"
+                    reason = "defensive_pull_ask_keep_bid"
             elif flow_dir < 0:
-                # Sell-sweep: dangerous to leave stale BID; adding short ask also risky.
+                # Sell-sweep: BID vulnerable, ASK non-vulnerable.
                 if q < 0:
                     ask_qty = 0  # don't add to short
                     bid_qty = min(max_q_def, max(min_q, bid_qty))  # keep unwind bid
                     reason = "defensive_unwind_bid"
                 elif q > 0:
-                    ask_qty = min(ask_qty, max(min_q, 1))
+                    ask_qty = min(max_q_def, max(min_q, ask_qty))  # unwind long is safe
                     bid_qty = 0  # don't add long into sell pressure
-                    reason = "defensive_pull_bid"
+                    reason = "defensive_pull_bid_keep_ask"
                 else:
                     ask_qty = min(ask_qty, min_q)
                     bid_qty = 0
-                    reason = "defensive_pull_bid"
+                    reason = "defensive_pull_bid_keep_ask"
             elif defensive or regime == "TOXIC_FLOW" or adverse_markout >= 0.20:
                 # Defensive but no clear direction: quote smaller on both sides.
                 bid_qty = min(bid_qty, min_q)
@@ -265,24 +268,52 @@ class AdversarialMarketMaker:
         if abs_q > 0.6:
             if q > 0:
                 bid_qty = 0 if abs_q > 0.85 else min(bid_qty, min_q)
+                ask_qty = max(ask_qty, min_q)  # keep unwind side alive
             else:
                 ask_qty = 0 if abs_q > 0.85 else min(ask_qty, min_q)
+                bid_qty = max(bid_qty, min_q)
+        # Super-linear unwind near hard cap.
+        if abs_q >= 0.95:
+            if q > 0:
+                bid_qty = 0
+                ask_qty = max(ask_qty, max(1, max_q_def // 2))
+            elif q < 0:
+                ask_qty = 0
+                bid_qty = max(bid_qty, max(1, max_q_def // 2))
 
         return bid_qty, ask_qty, defensive, reason
 
-    def _apply_hysteresis(self, side: str, target_price: int, target_qty: int, *, half_spread_ticks: int) -> tuple[int, int, bool]:
+    def _apply_hysteresis(
+        self,
+        side: str,
+        target_price: int,
+        target_qty: int,
+        *,
+        half_spread_ticks: int,
+        sigma_eff: float,
+        toxicity_score: float,
+        urgency: float = 0.0,
+    ) -> tuple[int, int, bool]:
         prev = self._last_bid if side == Side.BUY else self._last_ask
         if prev is None:
             return target_price, target_qty, True
-        # Scale-free, regime-adaptive hysteresis: fraction of current half-spread.
+        # Volatility-scaled hysteresis: preserve FIFO queue priority during 1-tick noise.
+        tick = max(1.0, float(self.config.tick_size))
+        vol_ticks = max(0.0, float(sigma_eff) - (0.25 * tick))  # ignore structural floor
+        vol_hyst = vol_ticks / max(tick, 0.5 * float(half_spread_ticks))
         adaptive_price_hyst = max(
             int(self.config.price_hysteresis_ticks),
-            int(math.ceil(max(1, half_spread_ticks) * 0.2)),
+            int(math.ceil(max(1.0, float(half_spread_ticks)) * (0.10 + 0.18 * min(1.5, vol_hyst) + 0.06 * max(0.0, min(1.0, toxicity_score))))),
         )
+        # Do not churn quote size on tiny updates unless urgency is high.
         adaptive_size_hyst = max(
             int(self.config.size_hysteresis),
-            int(math.ceil(max(1, self.config.max_quote_qty) * 0.15)),
+            int(math.ceil(max(1, self.config.max_quote_qty) * (0.10 + 0.10 * min(1.5, vol_hyst)))),
         )
+        # When inventory is extreme, allow faster unwind updates.
+        if urgency > 0.75:
+            adaptive_price_hyst = max(int(self.config.price_hysteresis_ticks), adaptive_price_hyst // 2)
+            adaptive_size_hyst = max(int(self.config.size_hysteresis), 1)
         price_delta = abs(int(target_price) - int(prev.price_ticks))
         qty_delta = abs(int(target_qty) - int(prev.qty))
         changed = (price_delta > adaptive_price_hyst) or (qty_delta > adaptive_size_hyst)
@@ -321,6 +352,16 @@ class AdversarialMarketMaker:
         tox_premium = float(self.config.k_tox) * (tox_score * tox_score) * float(self.config.spread_scale) * max(1.0, sigma_eff / tick)
         imbalance_premium = 0.25 * imbalance * max(tick, sigma_eff)
         half_spread = base_half + vol_premium + tox_premium + adverse_buffer + imbalance_premium
+        # Online realized-spread calibration: tighten in benign realized flow, widen when markouts negative.
+        rs = float(getattr(toxicity, "realized_spread_ewma_ticks", 0.0)) if toxicity is not None else 0.0
+        rs_norm = max(-1.0, min(1.0, rs / max(1.0, observed_spread if observed_spread > 0 else tick)))
+        if rs_norm < 0:
+            spread_mult = 1.0 + min(1.0, 1.0 * (-rs_norm) + 0.35 * tox_score)
+        else:
+            # Tighten only when flow is clearly benign.
+            benign = max(0.0, 1.0 - 1.8 * tox_score - 1.2 * adverse_markout)
+            spread_mult = 1.0 - min(0.12, 0.20 * rs_norm * benign)
+        half_spread *= max(0.88, min(2.0, spread_mult))
         half_spread_ticks = self._clamp_half_spread(half_spread)
 
         raw_bid = reservation - half_spread_ticks
@@ -345,12 +386,13 @@ class AdversarialMarketMaker:
         mid = float(getattr(features, "mid_price_ticks", (best_bid + best_ask) / 2.0)) if has_book else float(getattr(features, "mid_price_ticks", reservation))
         # In calm regimes, keep quotes competitive near touch (scale-free: only when not defensive/toxic).
         calm_join = (
-            tox_score < min(defensive_threshold, 0.50)
-            and adverse_markout < 0.10
-            and abs(flow_tox) < 0.35
-            and sweep < 0.35
+            tox_score < min(defensive_threshold, 0.55)
+            and adverse_markout < 0.12
+            and abs(flow_tox) < 0.38
+            and sweep < 0.40
             and regime != "TOXIC_FLOW"
         )
+        obi = float(getattr(features, "obi", 0.0))
         if calm_join and observed_spread > 0 and has_book:
             max_dist = observed_spread
             # Inventory-reducing side joins touch; risk-increasing side stays at/passive of touch.
@@ -367,23 +409,38 @@ class AdversarialMarketMaker:
             bid_px = max(bid_px, int(math.floor((mid - max_dist) / tick) * tick))
             ask_px = min(ask_px, int(math.ceil((mid + max_dist) / tick) * tick))
         elif has_book:
-            # Uncertain/toxic: step back from touch on the side exposed to flow.
+            # Uncertain/toxic: asymmetric side-pulling.
+            # Pull/widen the vulnerable side; keep non-vulnerable side active for mean-reverting flow.
             backoff = max(1, int(math.ceil(max(1.0, observed_spread) * (0.5 + 2.0 * max(tox_score, adverse_markout)))))
-            if flow_tox > 0.15 or (regime == "TOXIC_FLOW" and flow_tox >= 0):
-                ask_px = max(ask_px, int(best_ask) + backoff)  # don't get lifted
-            if flow_tox < -0.15 or (regime == "TOXIC_FLOW" and flow_tox <= 0):
-                bid_px = min(bid_px, int(best_bid) - backoff)  # don't get hit
-            # When toxic but flow direction unknown, pull both sides back.
-            if regime == "TOXIC_FLOW" and abs(flow_tox) <= 0.15:
-                bid_px = min(bid_px, int(best_bid) - backoff)
+            buy_pressure = flow_tox > 0.15 or (regime == "TOXIC_FLOW" and flow_tox >= 0) or (obi > 0.35 and tox_score > 0.45)
+            sell_pressure = flow_tox < -0.15 or (regime == "TOXIC_FLOW" and flow_tox <= 0) or (obi < -0.35 and tox_score > 0.45)
+            if buy_pressure and not sell_pressure:
+                # Vulnerable: ASK. Non-vulnerable: BID (can stay passive/competitive unless adding long).
                 ask_px = max(ask_px, int(best_ask) + backoff)
-            # If carrying inventory in toxic regime, price to unwind aggressively.
-            if q_norm > 0.1:
-                ask_px = min(ask_px, int(best_ask))  # join touch to unload
+                if q_norm >= 0.2:
+                    bid_px = min(bid_px, int(best_bid) - max(1, backoff // 2))
+                elif q_norm < -0.1:
+                    bid_px = max(bid_px, int(best_bid))  # keep bid to cover short into buy pressure
+            elif sell_pressure and not buy_pressure:
                 bid_px = min(bid_px, int(best_bid) - backoff)
+                if q_norm <= -0.2:
+                    ask_px = max(ask_px, int(best_ask) + max(1, backoff // 2))
+                elif q_norm > 0.1:
+                    ask_px = min(ask_px, int(best_ask))  # keep ask to unwind long into sell pressure
+            else:
+                # Direction unclear but toxic: pull both sides back modestly.
+                if regime == "TOXIC_FLOW" or tox_score >= defensive_threshold:
+                    bid_px = min(bid_px, int(best_bid) - max(1, backoff // 2))
+                    ask_px = max(ask_px, int(best_ask) + max(1, backoff // 2))
+            # Inventory-unwind preference: join touch on reducing side, pull adding side.
+            if q_norm > 0.1:
+                ask_px = min(ask_px, int(best_ask))  # join touch to unload long
+                if not sell_pressure:
+                    bid_px = min(bid_px, int(best_bid) - max(1, int(tick)))  # do not add to long
             elif q_norm < -0.1:
                 bid_px = max(bid_px, int(best_bid))
-                ask_px = max(ask_px, int(best_ask) + backoff)
+                if not buy_pressure:
+                    ask_px = max(ask_px, int(best_ask) + max(1, int(tick)))
 
         min_gap = max(1, int(self.config.tick_size))
         if ask_px <= bid_px:
@@ -397,15 +454,18 @@ class AdversarialMarketMaker:
         bid_intent: Optional[QuoteIntent] = None
         ask_intent: Optional[QuoteIntent] = None
 
+        urgency = abs(q_norm)
+        bid_urgency = urgency if q_norm < 0 else 0.0  # short -> bid reduces risk
+        ask_urgency = urgency if q_norm > 0 else 0.0  # long -> ask reduces risk
         if bid_qty > 0:
-            px, qty, _ = self._apply_hysteresis(Side.BUY, bid_px, bid_qty, half_spread_ticks=half_spread_ticks)
+            px, qty, _ = self._apply_hysteresis(Side.BUY, bid_px, bid_qty, half_spread_ticks=half_spread_ticks, sigma_eff=sigma_eff, toxicity_score=tox_score, urgency=bid_urgency)
             bid_intent = QuoteIntent(side=Side.BUY, price_ticks=px, qty=qty, post_only=post_only, reason=reason)
             self._last_bid = bid_intent
         else:
             self._last_bid = None
 
         if ask_qty > 0:
-            px, qty, _ = self._apply_hysteresis(Side.SELL, ask_px, ask_qty, half_spread_ticks=half_spread_ticks)
+            px, qty, _ = self._apply_hysteresis(Side.SELL, ask_px, ask_qty, half_spread_ticks=half_spread_ticks, sigma_eff=sigma_eff, toxicity_score=tox_score, urgency=ask_urgency)
             ask_intent = QuoteIntent(side=Side.SELL, price_ticks=px, qty=qty, post_only=post_only, reason=reason)
             self._last_ask = ask_intent
         else:

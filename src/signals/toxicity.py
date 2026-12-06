@@ -59,6 +59,7 @@ class ToxicitySnapshot:
     adverse_selection_premium_ticks: float
     recommended_half_spread_widen_ticks: float
     return_shock_z: float
+    realized_spread_ewma_ticks: float = 0.0
 
 
 @dataclass(slots=True)
@@ -66,6 +67,7 @@ class _PendingMarkout:
     ts: int
     side: str
     fill_mid: float
+    fill_price: float
     qty: int
     horizons: tuple[int, ...]
     remaining: set[int]
@@ -93,6 +95,7 @@ class ToxicityEstimator:
         self._ret_var_ewma: float = 0.0
         self._last_mid: float = 0.0
         self._pending: Deque[_PendingMarkout] = deque()
+        self._realized_spread_ewma: float = 0.0
         self._last: Optional[ToxicitySnapshot] = None
 
     @property
@@ -110,6 +113,7 @@ class ToxicityEstimator:
         self._ret_var_ewma = 0.0
         self._last_mid = 0.0
         self._pending.clear()
+        self._realized_spread_ewma = 0.0
         self._last = None
 
     def note_own_fill(self, *, timestamp: int, side: str, fill_price_ticks: int, qty: int, mid_price_ticks: float) -> None:
@@ -125,6 +129,7 @@ class ToxicityEstimator:
                 ts=int(timestamp),
                 side=side,
                 fill_mid=float(mid),
+                fill_price=float(fill_price_ticks),
                 qty=int(qty),
                 horizons=tuple(int(h) for h in self.config.markout_horizons),
                 remaining=set(int(h) for h in self.config.markout_horizons),
@@ -136,6 +141,7 @@ class ToxicityEstimator:
             # Decay stale adverse memory.
             a = self.config.markout_alpha
             self._adverse_markout_ewma = (1.0 - a) * self._adverse_markout_ewma
+            self._realized_spread_ewma = (1.0 - a * 0.25) * self._realized_spread_ewma
             return self._adverse_markout_ewma
         mid = _safe(mid_price_ticks, self._last_mid)
         if mid <= 0:
@@ -145,6 +151,8 @@ class ToxicityEstimator:
         new_q: Deque[_PendingMarkout] = deque()
         weighted = 0.0
         weight_sum = 0.0
+        realized_w = 0.0
+        realized_sum = 0.0
         for item in self._pending:
             age = int(timestamp) - item.ts
             max_h = max(item.horizons) if item.horizons else 1
@@ -161,6 +169,16 @@ class ToxicityEstimator:
             qty_w = max(1.0, float(item.qty))
             weighted += adverse * qty_w
             weight_sum += qty_w
+            # Realized spread net of short-horizon markout (ticks): capture minus adverse move.
+            if item.side == Side.BUY:
+                captured = float(item.fill_mid - item.fill_price)
+                adverse_ticks = float(item.fill_mid - mid)
+            else:
+                captured = float(item.fill_price - item.fill_mid)
+                adverse_ticks = float(mid - item.fill_mid)
+            realized_net = (2.0 * captured) - adverse_ticks
+            realized_sum += realized_net * qty_w
+            realized_w += qty_w
             if age < max_h:
                 new_q.append(item)
             # else: horizon elapsed, drop
@@ -174,6 +192,12 @@ class ToxicityEstimator:
             self._adverse_markout_ewma = (1.0 - alpha) * self._adverse_markout_ewma + alpha * target
         else:
             self._adverse_markout_ewma = (1.0 - a * 0.35) * self._adverse_markout_ewma
+        if realized_w > 0:
+            obs_spread = _clip(realized_sum / realized_w, -20.0, 20.0)
+            alpha_rs = a if obs_spread < self._realized_spread_ewma else (a * 0.35)
+            self._realized_spread_ewma = (1.0 - alpha_rs) * self._realized_spread_ewma + alpha_rs * obs_spread
+        else:
+            self._realized_spread_ewma = (1.0 - a * 0.25) * self._realized_spread_ewma
         return self._adverse_markout_ewma
 
     def update(
@@ -297,6 +321,7 @@ class ToxicityEstimator:
             adverse_selection_premium_ticks=_safe(premium, 0.0),
             recommended_half_spread_widen_ticks=_safe(widen, 0.0),
             return_shock_z=_safe(_clip(_safe(return_shock_z, 0.0), -20.0, 20.0), 0.0),
+            realized_spread_ewma_ticks=_safe(self._realized_spread_ewma, 0.0),
         )
         self._last = snap
         return snap

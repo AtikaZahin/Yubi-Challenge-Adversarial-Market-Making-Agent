@@ -470,9 +470,12 @@ class MarketSimulator:
         self._next_order_id += 1
         return oid
 
-    def _record_order(self, agent_id: str, order: Order) -> None:
+    def _record_order(self, agent_id: str, order: Order, *, quoted_spread_ticks: Optional[int] = None) -> None:
         self._step_new_orders += 1
-        self.ledger.record_order_submission(timestamp=self.state.ts, agent_id=agent_id, order=order)
+        if quoted_spread_ticks is None:
+            s = self.book.spread_ticks()
+            quoted_spread_ticks = int(s) if s is not None else None
+        self.ledger.record_order_submission(timestamp=self.state.ts, agent_id=agent_id, order=order, quoted_spread_ticks=quoted_spread_ticks)
         if order.status in ("OPEN", "PARTIALLY_FILLED"):
             self._cancel_index[order.order_id] = agent_id
 
@@ -791,6 +794,7 @@ class MarketSimulator:
                     "maker_fill_ratio": float(s["maker_fill_ratio"]),
                     "total_volume": int(s["total_volume"]),
                     "adverse_fills_count": int(s["adverse_fills_count"]),
+                    "avg_realized_spread_ticks": float(s["avg_realized_spread_ticks"]) if s.get("avg_realized_spread_ticks") is not None else 0.0,
                     "latency_p50_us": float(summary["latency_us"]["p50"]),
                     "latency_p95_us": float(summary["latency_us"]["p95"]),
                     "latency_p99_us": float(summary["latency_us"]["p99"]),
